@@ -2,7 +2,12 @@ use pad::{Alignment, PadStr};
 use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
-const MAX_LINE_LENGTH: u16 = 80;
+const MAX_LINE_LENGTH: usize = 80;
+/// Bars get at least this much space, even if lines exceed MAX_LINE_LENGTH
+const MIN_BAR_SPACE: usize = 20;
+/// The word column is not padded wider than this.
+/// Longer words exceed it instead of widening every line.
+const MAX_WORD_COLUMN_WIDTH: usize = 40;
 
 /// Generate a frequency map from a given text.
 ///
@@ -101,10 +106,13 @@ pub fn format_freq_map(freq_map: HashMap<String, i32>) -> String {
   }
 
   let max_number_length = highest_number.to_string().len();
-  let max_word_length = UnicodeWidthStr::width(longest_word);
+  let max_word_length =
+    UnicodeWidthStr::width(longest_word).min(MAX_WORD_COLUMN_WIDTH);
 
   let max_line_length = max_word_length + 2 + max_number_length + 2;
-  let remaining_space = MAX_LINE_LENGTH as usize - max_line_length;
+  let remaining_space = MAX_LINE_LENGTH
+    .saturating_sub(max_line_length)
+    .max(MIN_BAR_SPACE);
 
   let mut result = String::new();
 
@@ -150,6 +158,19 @@ mod tests {
     .collect();
 
     assert_eq!(frequency_map, expected_map);
+  }
+
+  #[test]
+  fn format_freq_map_with_long_word() {
+    let long_word = "a".repeat(100);
+    let freq_map = generate_frequency_map(&format!("{long_word} b b"), false);
+    let formatted = format_freq_map(freq_map);
+
+    assert!(formatted.contains(&long_word));
+    assert!(formatted.contains(&"▆".repeat(MIN_BAR_SPACE)));
+    // Short words are not padded to the width of the long word
+    let b_line = formatted.lines().find(|l| l.contains(" b ")).unwrap();
+    assert!(b_line.len() < MAX_LINE_LENGTH * 3);
   }
 
   #[test]
