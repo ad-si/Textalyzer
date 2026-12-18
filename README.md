@@ -53,7 +53,7 @@ Example JSON output:
 
 The duplication command analyzes files for duplicated text blocks. It can:
 - Analyze multiple files or recursively scan directories
-- Filter duplications based on minimum number of non-empty lines with `--min-lines=N` (default: 2)
+- Filter duplications based on minimum number of non-empty lines with `--min-lines=N` (default: 3)
 - Detect single-line duplications when using `--min-lines=1`
 - Rank duplications by number of consecutive lines
 - Show all occurrences with file and line references
