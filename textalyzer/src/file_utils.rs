@@ -1,10 +1,13 @@
 use crate::types::{FileEntry, LineEntry, MappedContent};
 use ignore::WalkBuilder;
+use ignore::WalkState;
 use memmap2::MmapOptions;
 use rayon::prelude::*;
 use std::error::Error;
-use std::fs::{self, File};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Merge lines from multiple files that pass the given filter
 /// into a single list. Works with both memory mapped and string content.
@@ -54,136 +57,141 @@ pub fn merge_file_lines(
     .collect()
 }
 
-/// Run Textalyzer with the given configuration.
-/// Recursively find all files in a directory using the ignore crate
-/// This respects .gitignore, .ignore, and other standard ignore files
+/// Maximum number of threads for file system access.
+/// More threads mostly add kernel lock contention instead of throughput.
+const MAX_IO_THREADS: usize = 8;
+
+fn io_threads() -> usize {
+  rayon::current_num_threads().clamp(1, MAX_IO_THREADS)
+}
+
+/// Recursively find all files in a directory using the ignore crate.
+/// This respects .gitignore, .ignore, and other standard ignore files.
+/// The directory is walked in parallel and the result is sorted.
 pub fn find_all_files(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
-  let mut files = Vec::new();
+  let files = Mutex::new(Vec::new());
 
-  // Use WalkBuilder from the ignore crate to handle gitignore patterns properly
-  let mut builder = WalkBuilder::new(dir);
-
-  // Configure the walker to respect standard ignore files
-  builder
+  WalkBuilder::new(dir)
     .git_global(true) // Use global gitignore
     .git_ignore(true) // Use git ignore
     .ignore(true) // Use .ignore files
     .git_exclude(true) // Use git exclude
-    .filter_entry(|e| {
-      // Add explicit filter for .git directories
-      let path = e.path();
-      // Skip .git directories
-      !(path.file_name() == Some(".git".as_ref())
-        || path.to_string_lossy().contains("/.git/"))
+    .filter_entry(|e| e.file_name() != ".git")
+    .threads(io_threads())
+    .build_parallel()
+    .run(|| {
+      // Flushed to `files` when the visitor is dropped
+      let mut batch = Batch {
+        local: Vec::new(),
+        files: &files,
+      };
+      Box::new(move |result| {
+        match result {
+          Ok(entry) => {
+            let is_file = match entry.file_type() {
+              Some(file_type) if file_type.is_file() => true,
+              // Symlinks given as root or followed: resolve them
+              Some(file_type) if file_type.is_symlink() => {
+                entry.path().is_file()
+              }
+              Some(_) => false,
+              None => entry.path().is_file(),
+            };
+            if is_file {
+              batch.local.push(entry.into_path());
+            }
+          }
+          Err(err) => {
+            // Log error but continue with other files
+            eprintln!("Error accessing path: {err}");
+          }
+        }
+        WalkState::Continue
+      })
     });
 
-  // Walk the directory and collect all files
-  for result in builder.build() {
-    match result {
-      Ok(entry) => {
-        let path = entry.path().to_path_buf();
-        if path.is_file() {
-          files.push(path);
-        }
-      }
-      Err(err) => {
-        // Log error but continue with other files
-        eprintln!("Error accessing path: {err}");
-      }
-    }
-  }
-
+  let mut files = files.into_inner().unwrap();
+  files.sort_unstable();
   Ok(files)
 }
 
-/// Load multiple files as FileEntry structs
-/// using memory mapping for improved performance
+/// Collects paths per walker thread and adds them
+/// to the shared list once the thread is done
+struct Batch<'a> {
+  local: Vec<PathBuf>,
+  files: &'a Mutex<Vec<PathBuf>>,
+}
+
+impl Drop for Batch<'_> {
+  fn drop(&mut self) {
+    self.files.lock().unwrap().append(&mut self.local);
+  }
+}
+
+/// Files smaller than this are read into memory instead of being memory
+/// mapped, because mapping has a high fixed cost per file
+const MMAP_MIN_SIZE: u64 = 1024 * 1024;
+
+/// Load a single text file.
+/// Returns None for unreadable, binary (containing NUL bytes),
+/// or non-UTF-8 files.
+fn load_file(path: &Path) -> Option<FileEntry> {
+  let name = path.to_string_lossy().into_owned();
+  let file = File::open(path).ok()?;
+  let len = file.metadata().ok()?.len();
+
+  if len >= MMAP_MIN_SIZE {
+    // SAFETY: The file could be modified while mapped.
+    // This is accepted as for any other memory mapping tool.
+    if let Ok(mmap) = unsafe { MmapOptions::new().map(&file) } {
+      if mmap.contains(&0) || std::str::from_utf8(&mmap).is_err() {
+        return None;
+      }
+      return Some(FileEntry {
+        name,
+        content: MappedContent::Mapped(mmap),
+      });
+    }
+  }
+
+  let mut bytes = Vec::with_capacity(len as usize);
+  (&file).read_to_end(&mut bytes).ok()?;
+  if bytes.contains(&0) {
+    return None;
+  }
+  let content = String::from_utf8(bytes).ok()?;
+  Some(FileEntry {
+    name,
+    content: MappedContent::String(content),
+  })
+}
+
+/// Load multiple files as FileEntry structs in parallel.
+/// Large files are memory mapped, small ones are read.
+/// Binary and non-UTF-8 files are skipped.
 pub fn load_files(
   paths: Vec<PathBuf>,
 ) -> Result<Vec<FileEntry>, Box<dyn Error>> {
-  // Use rayon's parallel iterator to process files in parallel
-  let file_entries: Vec<Option<FileEntry>> = paths
-    .par_iter()
-    .map(|path| {
-      // Try to memory map the file first
-      let result = (|| -> Result<FileEntry, Box<dyn Error>> {
-        // Open the file
-        let file = match File::open(path) {
-          Ok(f) => f,
-          Err(e) => {
-            return Err(
-              format!("Failed to open {}: {}", path.display(), e).into(),
-            )
-          }
-        };
-
-        // Check if the file is empty
-        let metadata = file.metadata()?;
-        if metadata.len() == 0 {
-          // Empty files can't be memory mapped, use empty string instead
-          return Ok(FileEntry {
-            name: path.to_string_lossy().into_owned(),
-            content: MappedContent::String(String::new()),
-          });
-        }
-
-        // Try to memory map the file
-        match unsafe { MmapOptions::new().map(&file) } {
-          Ok(mmap) => {
-            // Check if this looks like a binary file (contains null bytes)
-            if mmap.contains(&0) {
-              return Err("Binary file detected".into());
-            }
-
-            // Basic UTF-8 validation
-            match std::str::from_utf8(&mmap) {
-              Ok(_) => Ok(FileEntry {
-                name: path.to_string_lossy().into_owned(),
-                content: MappedContent::Mapped(mmap),
-              }),
-              Err(_) => Err("Invalid UTF-8 file".into()),
-            }
-          }
-          Err(e) => {
-            Err(format!("Failed to mmap {}: {}", path.display(), e).into())
-          }
-        }
-      })();
-
-      // If memory mapping fails, use regular string loading for small files
-      match result {
-        Ok(entry) => Some(entry),
-        Err(_) => {
-          // Fall back to reading the file as a string for small files
-          match fs::metadata(path) {
-            Ok(metadata) if metadata.len() < 1024 * 10 => {
-              // Only fall back for files < 10KB
-              match fs::read_to_string(path) {
-                Ok(content) if !content.contains('\0') => Some(FileEntry {
-                  name: path.to_string_lossy().into_owned(),
-                  content: MappedContent::String(content),
-                }),
-                _ => None,
-              }
-            }
-            _ => None,
-          }
-        }
-      }
-    })
-    .collect();
-
-  // Filter out None values (failed reads or binary files)
-  let valid_entries = file_entries.into_iter().flatten().collect();
-
-  Ok(valid_entries)
+  let load = || {
+    paths
+      .par_iter()
+      .filter_map(|path| load_file(path))
+      .collect()
+  };
+  let pool = rayon::ThreadPoolBuilder::new()
+    .num_threads(io_threads())
+    .build();
+  Ok(match pool {
+    Ok(pool) => pool.install(load),
+    Err(_) => load(),
+  })
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::types::MappedContent;
-  use std::fs::File;
+  use std::fs::{self, File};
   use std::io::Write;
   use tempfile::tempdir;
 
