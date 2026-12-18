@@ -1,6 +1,8 @@
+use crate::merge_counts;
+use crate::types::FileEntry;
 use crate::types::LineLengthItem;
-use crate::types::{FileEntry, MappedContent};
 use pad::{Alignment, PadStr};
+use rayon::prelude::*;
 use serde_json;
 use std::collections::HashMap;
 use std::error::Error;
@@ -13,27 +15,19 @@ const MAX_LINE_LENGTH_HISTOGRAM_BAR: usize = 60;
 fn calculate_line_length_histogram(
   files: &[FileEntry],
 ) -> HashMap<usize, usize> {
-  let mut histogram: HashMap<usize, usize> = HashMap::new();
-
-  for file in files {
-    let lines: Vec<&str> = match &file.content {
-      MappedContent::Mapped(mmap) => {
-        if let Ok(content) = std::str::from_utf8(mmap) {
-          content.lines().collect()
-        } else {
-          Vec::new() // Skip invalid UTF-8
+  files
+    .par_iter()
+    .fold(HashMap::new, |mut histogram, file| {
+      // Skip invalid UTF-8
+      if let Some(content) = file.content.as_str() {
+        for line in content.lines() {
+          let length = UnicodeWidthStr::width(line);
+          *histogram.entry(length).or_insert(0) += 1;
         }
       }
-      MappedContent::String(content) => content.lines().collect(),
-    };
-
-    for line in lines {
-      let length = UnicodeWidthStr::width(line);
-      *histogram.entry(length).or_insert(0) += 1;
-    }
-  }
-
-  histogram
+      histogram
+    })
+    .reduce(HashMap::new, merge_counts)
 }
 
 /// Formats the line length histogram into a string suitable for printing.
