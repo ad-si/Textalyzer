@@ -14,17 +14,32 @@ extern crate terminal_size;
 extern crate unicode_width;
 
 use colored::Colorize;
+use rayon::prelude::*;
+use std::collections::HashMap;
 use std::error::Error;
+use std::hash::Hash;
 use std::io::Write;
 use std::path::Path;
 
 use duplication::{find_duplicate_lines, find_multi_line_duplications};
 use file_utils::{find_all_files, load_files};
-use frequency::{format_freq_map, generate_frequency_map};
+use frequency::{add_word_frequencies, format_freq_map};
 use line_length::process_and_output_line_length;
 use output::output_duplications;
 use types::{Command, Config, FrequencyItem};
 use types::{DuplicationItem, DuplicationLocation};
+
+/// Merge two count maps by adding up the counts, reusing the larger map
+pub(crate) fn merge_counts<K: Eq + Hash, V: std::ops::AddAssign + Default>(
+  a: HashMap<K, V>,
+  b: HashMap<K, V>,
+) -> HashMap<K, V> {
+  let (mut large, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+  for (key, count) in small {
+    *large.entry(key).or_default() += count;
+  }
+  large
+}
 
 pub fn run<A: Write>(
   config: Config,
@@ -89,18 +104,16 @@ pub fn run<A: Write>(
       // Load all collected files
       let file_entries = load_files(all_files)?;
 
-      // Generate frequency map by combining all files
-      use std::collections::HashMap;
-      let mut combined_freq_map = HashMap::new();
-
-      for file_entry in file_entries {
-        if let Some(content) = file_entry.content.as_str() {
-          let freq_map = generate_frequency_map(content, case_sensitive);
-          for (word, count) in freq_map {
-            *combined_freq_map.entry(word).or_insert(0) += count;
+      // Count words per thread and merge the resulting maps
+      let combined_freq_map = file_entries
+        .par_iter()
+        .fold(HashMap::new, |mut freq_map, file_entry| {
+          if let Some(content) = file_entry.content.as_str() {
+            add_word_frequencies(content, case_sensitive, &mut freq_map);
           }
-        }
-      }
+          freq_map
+        })
+        .reduce(HashMap::new, merge_counts);
 
       if json {
         // Convert HashMap to Vec<FrequencyItem> for stable JSON output

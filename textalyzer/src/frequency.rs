@@ -36,21 +36,50 @@ pub fn generate_frequency_map(
   text: &str,
   case_sensitive: bool,
 ) -> HashMap<String, i32> {
+  let mut frequency_map = HashMap::new();
+  add_word_frequencies(text, case_sensitive, &mut frequency_map);
+  frequency_map
+}
+
+/// Add the word frequencies of a given text to an existing frequency map.
+pub fn add_word_frequencies(
+  text: &str,
+  case_sensitive: bool,
+  frequency_map: &mut HashMap<String, i32>,
+) {
   let words = text
     .split(|character| !char::is_alphabetic(character))
-    .filter(|word| word != &"");
-  let mut frequency_map = HashMap::new();
+    .filter(|word| !word.is_empty());
 
   for word in words {
-    let key = if case_sensitive {
-      word.to_string()
+    if case_sensitive || is_lowercase(word) {
+      increment(frequency_map, word);
     } else {
-      word.to_lowercase()
-    };
-    let count = frequency_map.entry(key).or_insert(0);
-    *count += 1;
+      increment(frequency_map, &word.to_lowercase());
+    }
   }
-  frequency_map
+}
+
+/// Increment the count of a word, allocating only for new words
+fn increment(frequency_map: &mut HashMap<String, i32>, word: &str) {
+  match frequency_map.get_mut(word) {
+    Some(count) => *count += 1,
+    None => {
+      frequency_map.insert(word.to_string(), 1);
+    }
+  }
+}
+
+/// Whether `to_lowercase` would return the word unchanged
+fn is_lowercase(word: &str) -> bool {
+  if word.is_ascii() {
+    !word.bytes().any(|byte| byte.is_ascii_uppercase())
+  } else {
+    word.chars().all(|character| {
+      let mut lower = character.to_lowercase();
+      lower.next() == Some(character) && lower.next().is_none()
+    })
+  }
 }
 
 /// Format a frequency map into a string.
@@ -119,6 +148,19 @@ mod tests {
     .iter()
     .cloned()
     .collect();
+
+    assert_eq!(frequency_map, expected_map);
+  }
+
+  #[test]
+  fn generate_frequency_map_lowercases_unicode() {
+    let text = "Ärger ärger ÄRGER straße STRASSE ǅ ǆ";
+    let frequency_map = generate_frequency_map(text, false);
+    let expected_map: HashMap<String, i32> =
+      [("ärger", 3), ("straße", 1), ("strasse", 1), ("ǆ", 2)]
+        .iter()
+        .map(|(word, count)| (word.to_string(), *count))
+        .collect();
 
     assert_eq!(frequency_map, expected_map);
   }
