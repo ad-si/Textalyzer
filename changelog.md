@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-18 - v0.6.0
+
+- Subcommand `histogram`:
+  - Add support for multiple paths.
+  - Add `--case-sensitive` flag.
+  - Fix crash and excessive padding when the text contains very long words.
+- Subcommand `duplication`:
+  - Speed up multi-line duplication detection by several orders of magnitude.
+  - Detect duplications that start with an indented line.
+  - Report remaining parts of duplications that partially overlap
+      a longer duplication.
+  - Make the output order deterministic.
+  - Speed up single-line duplication detection (`--min-lines=1`).
+- Speed up all subcommands by walking directories in parallel,
+    reading small files instead of memory-mapping them,
+    processing files in parallel, and buffering the output.
+- Library: `find_multi_line_duplications` takes a `min_lines` argument.
+- Update all dependencies.
+
+
 ## 2025-07-07 - v0.5.0
 
 - Add support for `--json` flag to `duplication` command
