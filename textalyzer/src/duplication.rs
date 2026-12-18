@@ -1,38 +1,59 @@
-use crate::file_utils::merge_file_lines;
 use crate::types::FileEntry;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 /// Find single-line duplications in a given text.
 /// Works with both memory mapped files and regular string content.
 /// Only includes lines with more than 5 characters after trimming.
+/// Lines are compared without leading and trailing whitespace.
+/// Sorted by line length, longest first.
 pub fn find_duplicate_lines(
   files: Vec<FileEntry>,
 ) -> Vec<(String, Vec<(String, u32)>)> {
-  let lines = merge_file_lines(
-    &|line: &&str| line.trim().len() > 5,
-    files, //
-  );
-  let mut line_map = HashMap::new();
-  let mut duplications = Vec::new();
+  let hash =
+    |line: &str| BuildHasherDefault::<DefaultHasher>::default().hash_one(line);
 
-  for line_entry in lines.iter() {
-    let line_count = line_map //
-      .entry(&line_entry.content)
-      .or_insert_with(Vec::new);
-    line_count.push((line_entry.file_name.clone(), line_entry.line_number));
-  }
+  // (hash, trimmed line, file index, line number)
+  let mut lines: Vec<(u64, &str, u32, u32)> = files
+    .par_iter()
+    .enumerate()
+    .flat_map_iter(|(file_idx, file)| {
+      file
+        .content
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .enumerate()
+        .filter_map(move |(line_idx, line)| {
+          let trimmed = line.trim();
+          (trimmed.len() > 5).then(|| {
+            (hash(trimmed), trimmed, file_idx as u32, line_idx as u32 + 1)
+          })
+        })
+    })
+    .collect();
 
-  for (line, line_locations) in line_map {
-    if line_locations.len() > 1 {
-      duplications.push((line.clone(), line_locations));
-    }
-  }
+  // Sorting by hash first makes most comparisons cheap.
+  // Equal lines end up next to each other, ordered by location.
+  lines.par_sort_unstable();
 
-  duplications.sort_by(|a, b| {
-    b.0.trim().len().cmp(
-      &a.0.trim().len(), //
-    )
+  let mut duplications: Vec<(String, Vec<(String, u32)>)> = lines
+    .par_chunk_by(|a, b| a.0 == b.0 && a.1 == b.1)
+    .filter(|group| group.len() > 1)
+    .map(|group| {
+      let locations = group
+        .iter()
+        .map(|&(_, _, file_idx, line_num)| {
+          (files[file_idx as usize].name.clone(), line_num)
+        })
+        .collect();
+      (group[0].1.to_string(), locations)
+    })
+    .collect();
+
+  duplications.par_sort_unstable_by(|a, b| {
+    b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0))
   });
 
   duplications
