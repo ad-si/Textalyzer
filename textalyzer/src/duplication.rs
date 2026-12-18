@@ -1,8 +1,7 @@
 use crate::file_utils::merge_file_lines;
-use crate::types::{FileEntry, MappedContent};
+use crate::types::FileEntry;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
 
 /// Find single-line duplications in a given text.
 /// Works with both memory mapped files and regular string content.
@@ -39,303 +38,392 @@ pub fn find_duplicate_lines(
   duplications
 }
 
+/// Location of a line: (file index, 0-based line index)
+type Pos = (u32, u32);
+
 /// Find duplications across files, utilizing parallel processing.
 ///
 /// This function detects sequences of consecutive lines that are duplicated
 /// across files or within the same file, prioritizing longer sequences.
-/// Captures all duplications, including single-line ones, but they will be
-/// filtered later based on the min_lines parameter.
-/// Empty lines are not counted when determining line count for filtering.
+/// Lines are compared without leading and trailing whitespace.
+/// Only blocks with at least `min_lines` non-empty lines are reported.
+/// Empty lines are not counted when determining the line count.
 /// When duplications overlap, only the longest one is kept.
 ///
-/// Uses memory mapping for improved performance with large files.
+/// Algorithm:
+/// 1. Every trimmed line is interned to an integer id (0 = empty line).
+/// 2. Every non-empty start position is keyed by the id sequence up to
+///    its `min_lines`-th non-empty line. Only positions sharing a key
+///    can start a qualifying duplication.
+/// 3. Within a key group, only left-maximal pairs are compared
+///    (pairs whose preceding lines differ), because every other pair
+///    is contained in a longer duplication.
+/// 4. Overlapping duplications are resolved greedily, longest first.
+/// 5. Claimed lines are masked and steps 2-4 repeat until nothing new
+///    is found, so remainders of partially overlapped duplications
+///    are reported as well.
 pub fn find_multi_line_duplications(
   files: Vec<FileEntry>,
+  min_lines: usize,
 ) -> Vec<(String, Vec<(String, u32)>)> {
-  // Type definitions to reduce complexity
-  type Location = (String, u32);
-  type LineIndex = HashMap<String, Vec<Location>>;
-  type BlocksMap = HashMap<String, Vec<Location>>;
-  type SharedLineIndex = Arc<Mutex<LineIndex>>;
-  type SharedBlocksMap = Arc<Mutex<BlocksMap>>;
+  let min_lines = min_lines.max(1);
 
-  // Create a mapping of file lines for each file
-  let file_lines_map: HashMap<String, Vec<String>> = files
-    .iter()
+  let file_lines: Vec<Vec<&str>> = files
+    .par_iter()
     .map(|f| {
-      // Get the lines from either mapped or string content
-      let lines: Vec<String> = match &f.content {
-        MappedContent::Mapped(mmap) => {
-          if let Ok(content) = std::str::from_utf8(mmap) {
-            content.lines().map(String::from).collect()
+      f.content
+        .as_str()
+        .map(|c| c.lines().collect())
+        .unwrap_or_default()
+    })
+    .collect();
+
+  // Intern trimmed lines. Id 0 is reserved for empty lines.
+  let mut interner: HashMap<&str, u32> = HashMap::new();
+  let file_ids: Vec<Vec<u32>> = file_lines
+    .iter()
+    .map(|lines| {
+      lines
+        .iter()
+        .map(|line| {
+          let trimmed = line.trim();
+          if trimmed.is_empty() {
+            0
           } else {
-            Vec::new()
+            let next_id = interner.len() as u32 + 1;
+            *interner.entry(trimmed).or_insert(next_id)
           }
-        }
-        MappedContent::String(content) => {
-          content.lines().map(String::from).collect()
-        }
-      };
-      (f.name.clone(), lines)
+        })
+        .collect()
     })
     .collect();
+  let interned_count = interner.len() as u32;
+  drop(interner);
 
-  // Create initial line index - map from line content to locations
-  // Using a shared hash map for concurrent access
-  let line_index: SharedLineIndex = Arc::new(Mutex::new(HashMap::new()));
+  let non_empty_prefix = non_empty_prefix_sums(&file_ids);
 
-  // Build the initial index of duplicate lines in parallel
-  files.par_iter().for_each(|file_entry| {
-    if let Some(file_lines) = file_lines_map.get(&file_entry.name) {
-      let mut local_entries = Vec::new();
-
-      // Process each line in the file and store entries in a local collection
-      for (i, line) in file_lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-          local_entries.push((
-            trimmed.to_string(), // key used for matching
-            (file_entry.name.clone(), (i + 1) as u32),
-          ));
-        }
-      }
-
-      // Update the shared line index less frequently
-      let mut index = line_index.lock().unwrap();
-      for (line, location) in local_entries {
-        index.entry(line).or_default().push(location);
-      }
-    }
-  });
-
-  // Get the inner value from Arc<Mutex<T>>
-  let raw_line_index = Arc::try_unwrap(line_index)
-    .expect("References to line_index still exist")
-    .into_inner()
-    .expect("Failed to unwrap Mutex");
-
-  // Only keep lines that appear in multiple locations (duplicates)
-  let duplicate_lines: HashMap<String, Vec<(String, u32)>> = raw_line_index
-    .into_iter()
-    .filter(|(_, locations)| locations.len() > 1)
-    .collect();
-
-  // For efficiency, only consider lines that appear as duplicates
-  let duplicate_line_set: HashSet<String> =
-    duplicate_lines.keys().cloned().collect();
-
-  // Create a thread-safe container for blocks
-  let blocks_map: SharedBlocksMap = Arc::new(Mutex::new(HashMap::new()));
-
-  // Process each file in parallel
-  files.par_iter().for_each(|file_entry| {
-    let file_name = &file_entry.name;
-    if let Some(file_lines) = file_lines_map.get(file_name) {
-      let file_len = file_lines.len();
-
-      // Local collection to minimize locks
-      let mut local_blocks: HashMap<String, Vec<(String, u32)>> =
-        HashMap::new();
-
-      // For each potential starting position
-      for start_idx in 0..file_len {
-        // Skip if the first line isn't a known duplicate or is empty
-        if start_idx < file_lines.len() {
-          let first_line = &file_lines[start_idx];
-          if !duplicate_line_set.contains(first_line)
-            || first_line.trim().is_empty()
-          {
-            continue;
-          }
-
-          // Get all locations where this first line appears
-          if let Some(locations) = duplicate_lines.get(first_line) {
-            // For each other place this line appears
-            for (other_file, other_line_num) in locations {
-              // Skip if it's the same position we're checking from
-              if other_file == file_name
-                && *other_line_num == (start_idx as u32 + 1)
-              {
-                continue;
-              }
-
-              // Look up the other file's lines
-              if let Some(other_file_lines) = file_lines_map.get(other_file) {
-                let other_start_idx = (*other_line_num - 1) as usize;
-                let other_file_len = other_file_lines.len();
-
-                // Calculate maximum possible match length
-                let max_len = std::cmp::min(
-                  file_len - start_idx,
-                  other_file_len - other_start_idx,
-                );
-
-                // Find how many consecutive lines match
-                let mut match_len = 0;
-                for offset in 0..max_len {
-                  if start_idx + offset < file_lines.len()
-                    && other_start_idx + offset < other_file_lines.len()
-                    && file_lines[start_idx + offset].trim()
-                      == other_file_lines[other_start_idx + offset].trim()
-                  {
-                    match_len += 1;
-                  } else {
-                    break;
-                  }
-                }
-
-                // Only process matches of at least 1 line
-                if match_len >= 1 {
-                  // Slice with the original (indented) lines that form this block
-                  let block_lines =
-                    &file_lines[start_idx..start_idx + match_len];
-
-                  // Determine the minimum leading-whitespace width
-                  let min_indent = block_lines
-                    .iter()
-                    .filter_map(|l| {
-                      let trimmed = l.trim_start();
-                      if trimmed.is_empty() {
-                        None
-                      } else {
-                        Some(l.len() - trimmed.len()) // number of leading white-space bytes
-                      }
-                    })
-                    .min()
-                    .unwrap_or(0);
-
-                  // Re-build block with that common indent removed
-                  let block = block_lines
-                    .iter()
-                    .map(|l| {
-                      if l.len() >= min_indent {
-                        l[min_indent..].to_string()
-                      } else {
-                        l.clone()
-                      }
-                    })
-                    .collect::<Vec<String>>()
-                    .join("\n");
-
-                  // Use our local hash map for faster lookups
-                  let locations = local_blocks.entry(block).or_default();
-
-                  // Add the current file location if not already present
-                  let current_loc = (file_name.clone(), start_idx as u32 + 1);
-                  if !locations.contains(&current_loc) {
-                    locations.push(current_loc);
-                  }
-
-                  // Add the other location if not already present
-                  let other_loc = (other_file.clone(), *other_line_num);
-                  if !locations.contains(&other_loc) {
-                    locations.push(other_loc);
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // Merge local blocks into the shared map
-      if !local_blocks.is_empty() {
-        let mut shared_blocks = blocks_map.lock().unwrap();
-        for (block, locations) in local_blocks {
-          let shared_locations = shared_blocks.entry(block).or_default();
-          for loc in locations {
-            if !shared_locations.contains(&loc) {
-              shared_locations.push(loc);
-            }
-          }
-        }
-      }
-    }
-  });
-
-  // Get the inner value from Arc<Mutex<T>>
-  let raw_blocks_map = Arc::try_unwrap(blocks_map)
-    .expect("References to blocks_map still exist")
-    .into_inner()
-    .expect("Failed to unwrap Mutex");
-
-  // Convert to Vec and filter basic criteria
-  let mut all_blocks: Vec<(String, Vec<(String, u32)>)> = raw_blocks_map
-    .into_iter()
-    .filter(|(content, _)| {
-      // Keep any block with at least one duplicate and one non-empty line
-      // Final filtering by min_lines will happen in lib.rs
-      content
-        .split('\n')
-        .filter(|line| !line.trim().is_empty())
-        .count()
-        >= 1
-    })
-    .collect();
-
-  // Sort by most non-empty lines first, then by length
-  all_blocks.sort_by(|a, b| {
-    // Count non-empty lines in each block
-    let a_lines = a
-      .0
-      .split('\n')
-      .filter(|line| !line.trim().is_empty())
-      .count();
-    let b_lines = b
-      .0
-      .split('\n')
-      .filter(|line| !line.trim().is_empty())
-      .count();
-
-    let line_cmp = b_lines.cmp(&a_lines);
-    if line_cmp == std::cmp::Ordering::Equal {
-      b.0.len().cmp(&a.0.len())
-    } else {
-      line_cmp
-    }
-  });
-
-  // Process overlapping duplications
-  // This part is not parallelized because it processes items sequentially
-  // based on their sorted order
+  // Lines already claimed by a reported duplication
+  let mut used: Vec<Vec<bool>> =
+    file_ids.iter().map(|ids| vec![false; ids.len()]).collect();
+  // Ids used for masking claimed lines, so they never match again
+  let mut next_unique_id = interned_count + 1;
+  let mut ids = file_ids;
   let mut result = Vec::new();
-  let mut used_positions: HashMap<(String, u32), usize> = HashMap::new();
 
-  for (content, locations) in all_blocks {
-    let lines_count = content.matches('\n').count() + 1;
-    let mut valid_locations = Vec::new();
+  // A duplication can lose against an overlapping longer one at some of
+  // its locations, while its remaining part is still duplicated elsewhere.
+  // Therefore claimed lines are masked and the detection is repeated
+  // until no further duplications are found.
+  loop {
+    let blocks = find_blocks(&ids, min_lines);
 
-    // Check each location for overlap
-    for (file, line_num) in &locations {
-      let end_line = line_num + lines_count as u32 - 1;
-      let mut position_free = true;
+    // Render block content and gather sort keys
+    let mut blocks: Vec<RenderedBlock> = blocks
+      .into_par_iter()
+      .map(|(positions, len)| {
+        let (file, start) = positions[0];
+        let (file, start) = (file as usize, start as usize);
+        let end = start + len as usize;
+        let prefix = &non_empty_prefix[file];
+        let non_empty = (prefix[end] - prefix[start]) as usize;
+        let content = dedent(&file_lines[file][start..end]);
+        (non_empty, content, positions, len)
+      })
+      .collect();
 
-      // Fast overlap check - break early
-      for l in *line_num..=end_line {
-        if let Some(idx) = used_positions.get(&(file.clone(), l)) {
-          if *idx < result.len() {
-            position_free = false;
-            break;
+    // Most non-empty lines first, then longest content.
+    // Ties are broken by location for deterministic output.
+    blocks.par_sort_unstable_by(sort_order);
+
+    // Greedily keep the longest duplications and drop overlapping ones
+    let found_before = result.len();
+    for (non_empty, content, positions, len) in blocks {
+      let valid: Vec<Pos> = positions
+        .into_iter()
+        .filter(|&(file, start)| {
+          let range = start as usize..(start + len) as usize;
+          !used[file as usize][range].iter().any(|&u| u)
+        })
+        .collect();
+
+      if valid.len() >= 2 {
+        for &(file, start) in &valid {
+          let range = start as usize..(start + len) as usize;
+          used[file as usize][range.clone()].fill(true);
+          for id in &mut ids[file as usize][range] {
+            *id = next_unique_id;
+            next_unique_id += 1;
           }
         }
-      }
-
-      if position_free {
-        valid_locations.push((file.clone(), *line_num));
-        // Mark positions as used
-        for l in *line_num..=end_line {
-          used_positions.insert((file.clone(), l), result.len());
-        }
+        result.push((non_empty, content, valid, len));
       }
     }
 
-    // Only keep duplications with at least 2 valid locations
-    if valid_locations.len() >= 2 {
-      result.push((content, valid_locations));
+    if result.len() == found_before {
+      break;
     }
   }
 
+  result.sort_unstable_by(sort_order);
   result
+    .into_iter()
+    .map(|(_, content, positions, _)| {
+      let locations = positions
+        .into_iter()
+        .map(|(file, start)| (files[file as usize].name.clone(), start + 1))
+        .collect();
+      (content, locations)
+    })
+    .collect()
+}
+
+type RenderedBlock = (usize, String, Vec<Pos>, u32);
+
+/// Most non-empty lines first, then longest content, then by location
+fn sort_order(a: &RenderedBlock, b: &RenderedBlock) -> std::cmp::Ordering {
+  b.0
+    .cmp(&a.0)
+    .then_with(|| b.1.len().cmp(&a.1.len()))
+    .then_with(|| a.2.cmp(&b.2))
+}
+
+/// Prefix sums of non-empty lines (id != 0) per file for O(1) counting
+fn non_empty_prefix_sums(file_ids: &[Vec<u32>]) -> Vec<Vec<u32>> {
+  file_ids
+    .iter()
+    .map(|ids| {
+      let mut acc = 0;
+      std::iter::once(0)
+        .chain(ids.iter().map(|&id| {
+          acc += (id != 0) as u32;
+          acc
+        }))
+        .collect()
+    })
+    .collect()
+}
+
+/// Find all left- and right-maximal duplicated line sequences
+/// with at least `min_lines` non-empty lines.
+/// Returns (sorted start positions, length in lines) per block.
+fn find_blocks(
+  file_ids: &[Vec<u32>],
+  min_lines: usize,
+) -> Vec<(Vec<Pos>, u32)> {
+  let non_empty_prefix = non_empty_prefix_sums(file_ids);
+  // Group start positions by the id sequence spanning `min_lines`
+  // non-empty lines
+  let mut groups: HashMap<&[u32], Vec<Pos>> = HashMap::new();
+  for (file_idx, ids) in file_ids.iter().enumerate() {
+    let prefix = &non_empty_prefix[file_idx];
+    // Index of the line after the n-th non-empty line (n = prefix value)
+    let mut ends: Vec<usize> = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+      if id != 0 {
+        ends.push(i + 1);
+      }
+    }
+    for (start, &id) in ids.iter().enumerate() {
+      if id == 0 {
+        continue;
+      }
+      let first = prefix[start] as usize; // non-empty lines before start
+      if let Some(&end) = ends.get(first + min_lines - 1) {
+        groups
+          .entry(&ids[start..end])
+          .or_default()
+          .push((file_idx as u32, start as u32));
+      }
+    }
+  }
+
+  // Context preceding a position: (number of directly preceding empty
+  // lines, id of the non-empty line before them).
+  // None if the start of the file is reached.
+  let left_context = |(file, start): Pos| -> Option<(u32, u32)> {
+    let ids = &file_ids[file as usize];
+    let mut empty = 0;
+    for i in (0..start as usize).rev() {
+      if ids[i] == 0 {
+        empty += 1;
+      } else {
+        return Some((empty, ids[i]));
+      }
+    }
+    None
+  };
+
+  // Find duplicated blocks: (start positions, length in lines)
+  groups
+    .into_par_iter()
+    .filter(|(_, positions)| positions.len() > 1)
+    .flat_map_iter(|(key, mut positions)| {
+      let floor = key.len() as u32;
+      let found =
+        maximal_matches(&mut positions, floor, file_ids, &left_context);
+
+      // Group positions by block content (identical id sequences)
+      let mut by_block: HashMap<&[u32], (Vec<Pos>, u32)> = HashMap::new();
+      for ((file, start), len) in found {
+        let ids = &file_ids[file as usize];
+        let key = &ids[start as usize..(start + len) as usize];
+        let entry = by_block.entry(key).or_insert_with(|| (Vec::new(), len));
+        entry.0.push((file, start));
+      }
+      by_block.into_values().map(|(mut positions, len)| {
+        positions.sort_unstable();
+        (positions, len)
+      })
+    })
+    .collect()
+}
+
+/// Length of the common line sequence starting at two positions
+fn match_len(file_ids: &[Vec<u32>], (fa, pa): Pos, (fb, pb): Pos) -> u32 {
+  let a = &file_ids[fa as usize][pa as usize..];
+  let b = &file_ids[fb as usize][pb as usize..];
+  a.iter().zip(b).take_while(|(x, y)| x == y).count() as u32
+}
+
+/// For positions sharing a common prefix of `floor` lines, find every
+/// (position, length) for which a left-maximal duplication exists:
+/// another position with a different left context whose common
+/// line sequence has exactly this length.
+///
+/// Positions are sorted by the line sequence starting at them.
+/// The match length of two positions is then the minimum of the match
+/// lengths of all neighbors between them (answered via a sparse table).
+/// Walking away from a position, this minimum only decreases, so the walk
+/// stops as soon as it reaches `floor`.
+fn maximal_matches(
+  positions: &mut [Pos],
+  floor: u32,
+  file_ids: &[Vec<u32>],
+  left_context: &dyn Fn(Pos) -> Option<(u32, u32)>,
+) -> HashSet<(Pos, u32)> {
+  let mut found = HashSet::new();
+  let suffix = |(f, s): Pos| &file_ids[f as usize][s as usize..];
+  positions.sort_unstable_by(|&a, &b| suffix(a).cmp(suffix(b)));
+
+  // Pairs with the same left context can be extended to the left,
+  // so their duplication is part of a longer one.
+  // Positions at the start of a file get a unique partition.
+  let mut ctx_ids: HashMap<(u32, u32), u32> = HashMap::new();
+  let part: Vec<u32> = positions
+    .iter()
+    .enumerate()
+    .map(|(i, &pos)| match left_context(pos) {
+      Some(ctx) => {
+        let next = ctx_ids.len() as u32;
+        *ctx_ids.entry(ctx).or_insert(next)
+      }
+      None => u32::MAX - i as u32,
+    })
+    .collect();
+  if part.iter().all(|&p| p == part[0]) {
+    return found;
+  }
+
+  let n = positions.len();
+  // Sparse table over match lengths of neighbors
+  let mut table: Vec<Vec<u32>> = vec![positions
+    .windows(2)
+    .map(|w| match_len(file_ids, w[0], w[1]))
+    .collect()];
+  let mut width = 1;
+  while 2 * width < n {
+    let prev = table.last().unwrap();
+    let row = (0..prev.len() - width)
+      .map(|i| prev[i].min(prev[i + width]))
+      .collect();
+    table.push(row);
+    width *= 2;
+  }
+  // Match length of positions[a] and positions[b] with a < b
+  let lcp = |a: usize, b: usize| -> u32 {
+    let level = (usize::BITS - 1 - (b - a).leading_zeros()) as usize;
+    table[level][a].min(table[level][b - (1 << level)])
+  };
+
+  // Nearest index to the left / right with a different partition
+  let mut prev_diff: Vec<Option<usize>> = vec![None; n];
+  for i in 1..n {
+    prev_diff[i] = if part[i - 1] != part[i] {
+      Some(i - 1)
+    } else {
+      prev_diff[i - 1]
+    };
+  }
+  let mut next_diff: Vec<Option<usize>> = vec![None; n];
+  for i in (0..n - 1).rev() {
+    next_diff[i] = if part[i + 1] != part[i] {
+      Some(i + 1)
+    } else {
+      next_diff[i + 1]
+    };
+  }
+
+  for i in 0..n {
+    let mut last = None;
+    let mut j = prev_diff[i];
+    while let Some(jj) = j {
+      let len = lcp(jj, i);
+      if last != Some(len) {
+        found.insert((positions[i], len));
+        last = Some(len);
+      }
+      if len == floor || jj == 0 {
+        break;
+      }
+      j = if part[jj - 1] != part[i] {
+        Some(jj - 1)
+      } else {
+        prev_diff[jj - 1]
+      };
+    }
+
+    let mut j = next_diff[i];
+    while let Some(jj) = j {
+      let len = lcp(i, jj);
+      if last != Some(len) {
+        found.insert((positions[i], len));
+        last = Some(len);
+      }
+      if len == floor || jj == n - 1 {
+        break;
+      }
+      j = if part[jj + 1] != part[i] {
+        Some(jj + 1)
+      } else {
+        next_diff[jj + 1]
+      };
+    }
+  }
+
+  found
+}
+
+/// Join lines while removing their common leading whitespace.
+/// Whitespace-only lines become empty.
+fn dedent(lines: &[&str]) -> String {
+  let min_indent = lines
+    .iter()
+    .filter(|l| !l.trim().is_empty())
+    .map(|l| l.len() - l.trim_start().len())
+    .min()
+    .unwrap_or(0);
+
+  lines
+    .iter()
+    .map(|l| {
+      if l.trim().is_empty() {
+        ""
+      } else {
+        l.get(min_indent..).unwrap_or_else(|| l.trim_start())
+      }
+    })
+    .collect::<Vec<&str>>()
+    .join("\n")
 }
 
 #[cfg(test)]
@@ -413,7 +501,7 @@ mod tests {
     };
 
     let files = vec![file1, file2];
-    let duplications = find_multi_line_duplications(files);
+    let duplications = find_multi_line_duplications(files, 1);
 
     // With overlap handling, we should only have the 3-line duplication
     // because it's longer than the 2-line duplication and they overlap
@@ -469,7 +557,7 @@ mod tests {
     };
 
     let files = vec![file1, file2];
-    let duplications = find_multi_line_duplications(files);
+    let duplications = find_multi_line_duplications(files, 1);
 
     // We should have both duplications since they don't overlap
     assert_eq!(duplications.len(), 2, "Expected exactly 2 duplications");
@@ -544,7 +632,7 @@ mod tests {
 
     // Measure performance
     let start = Instant::now();
-    let duplications = find_multi_line_duplications(file_entries);
+    let duplications = find_multi_line_duplications(file_entries, 3);
     let duration = start.elapsed();
 
     println!("Time elapsed: {:?}", duration);
@@ -570,15 +658,69 @@ mod tests {
     };
 
     // Detect duplicates (multi-line)
-    let dups = find_multi_line_duplications(vec![file1, file2]);
+    let dups = find_multi_line_duplications(vec![file1, file2], 1);
 
     // Expect exactly one 3-line duplication independent of indentation
     assert_eq!(dups.len(), 1);
     let (block, locs) = &dups[0];
     assert_eq!(
-      block, "fn main() {\nprintln!(\"Hello\");\n}",
-      "Block should be compared without leading spaces"
+      block, "fn main() {\n    println!(\"Hello\");\n}",
+      "Common indentation of the first location should be removed"
     );
     assert_eq!(locs.len(), 2, "Both files should be reported");
+  }
+
+  fn entry(name: &str, content: &str) -> FileEntry {
+    FileEntry {
+      name: name.into(),
+      content: MappedContent::String(content.into()),
+    }
+  }
+
+  #[test]
+  fn test_duplication_starting_with_indented_line() {
+    let file1 = entry(
+      "file1.txt",
+      "fn a() {\n    let x = compute();\n    let y = x + 1;\n    print(y);\n}\n",
+    );
+    let file2 = entry(
+      "file2.txt",
+      "fn b() {\n    let x = compute();\n    let y = x + 1;\n    print(y);\n}\n",
+    );
+
+    let dups = find_multi_line_duplications(vec![file1, file2], 3);
+
+    assert_eq!(
+      dups,
+      vec![(
+        "    let x = compute();\n    let y = x + 1;\n    print(y);\n}".into(),
+        vec![("file1.txt".into(), 2), ("file2.txt".into(), 2)],
+      )]
+    );
+  }
+
+  #[test]
+  fn test_remainder_of_partially_overlapped_duplication() {
+    // "k c1 c2 c3 c4" is duplicated in file1 and file2,
+    // but in file1 its first line belongs to the longer "x1 … x5 k" block
+    let file1 = entry("file1.txt", "x1\nx2\nx3\nx4\nx5\nk\nc1\nc2\nc3\nc4\n");
+    let file2 = entry("file2.txt", "y\nk\nc1\nc2\nc3\nc4\n");
+    let file3 = entry("file3.txt", "x1\nx2\nx3\nx4\nx5\nk\nz\n");
+
+    let dups = find_multi_line_duplications(vec![file1, file2, file3], 3);
+
+    assert_eq!(
+      dups,
+      vec![
+        (
+          "x1\nx2\nx3\nx4\nx5\nk".into(),
+          vec![("file1.txt".into(), 1), ("file3.txt".into(), 1)],
+        ),
+        (
+          "c1\nc2\nc3\nc4".into(),
+          vec![("file1.txt".into(), 7), ("file2.txt".into(), 3)],
+        ),
+      ]
+    );
   }
 }

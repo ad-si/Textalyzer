@@ -182,19 +182,8 @@ pub fn run<A: Write>(
         // For min_lines of 1, use the single-line detection function
         find_duplicate_lines(file_entries)
       } else {
-        // For min_lines > 1, use the multi-line detection with filtering
-        let mut results = find_multi_line_duplications(file_entries);
-
-        // Only include those with at least min_lines non-empty lines
-        results.retain(|(content, _)| {
-          let non_empty_lines = content
-            .split('\n')
-            .filter(|line| !line.trim().is_empty())
-            .count();
-          non_empty_lines >= min_lines
-        });
-
-        results
+        // For min_lines > 1, use the multi-line detection
+        find_multi_line_duplications(file_entries, min_lines)
       };
 
       if json {

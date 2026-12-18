@@ -19,6 +19,6 @@ pub fn get_dup_lines(text: String) -> String {
     name: "textarea".to_string(),
     content: MappedContent::String(text),
   };
-  let duplications = find_multi_line_duplications(vec![temp_file]);
+  let duplications = find_multi_line_duplications(vec![temp_file], 1);
   serde_json::to_string(&duplications).unwrap()
 }
