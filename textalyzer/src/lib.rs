@@ -166,16 +166,18 @@ pub fn run<A: Write>(
         } else if path.is_dir() {
           // Directory traversal
           let files = find_all_files(path)?;
-          writeln!(
-            &mut output_stream,
-            "{}",
-            format!(
-              "🔎 Scanning {} files in directory: {}",
-              files.len(),
-              path.display()
-            )
-            .bold()
-          )?;
+          if !json {
+            writeln!(
+              &mut output_stream,
+              "{}",
+              format!(
+                "🔎 Scanning {} files in directory: {}",
+                files.len(),
+                path.display()
+              )
+              .bold()
+            )?;
+          }
 
           all_files.extend(files);
           scanned_dirs += 1;
@@ -186,7 +188,7 @@ pub fn run<A: Write>(
         }
       }
 
-      if scanned_dirs == 0 && scanned_files > 0 {
+      if !json && scanned_dirs == 0 && scanned_files > 0 {
         writeln!(
           &mut output_stream,
           "{}",
@@ -245,16 +247,18 @@ pub fn run<A: Write>(
         } else if path.is_dir() {
           // Directory traversal
           let files = find_all_files(path)?;
-          writeln!(
-            &mut output_stream,
-            "{}",
-            format!(
-              "🔎 Scanning {} files in directory: {}",
-              files.len(),
-              path.display()
-            )
-            .bold()
-          )?;
+          if !json {
+            writeln!(
+              &mut output_stream,
+              "{}",
+              format!(
+                "🔎 Scanning {} files in directory: {}",
+                files.len(),
+                path.display()
+              )
+              .bold()
+            )?;
+          }
 
           all_files.extend(files);
           scanned_dirs += 1;
@@ -265,7 +269,7 @@ pub fn run<A: Write>(
         }
       }
 
-      if scanned_dirs == 0 && scanned_files > 0 {
+      if !json && scanned_dirs == 0 && scanned_files > 0 {
         writeln!(
           &mut output_stream,
           "{}",
