@@ -1,5 +1,7 @@
+use crate::normalize_nfc;
 use pad::{Alignment, PadStr};
 use std::collections::HashMap;
+use unicode_normalization::char::is_combining_mark;
 use unicode_width::UnicodeWidthStr;
 
 const MAX_LINE_LENGTH: usize = 80;
@@ -52,17 +54,37 @@ pub fn add_word_frequencies(
   case_sensitive: bool,
   frequency_map: &mut HashMap<String, i32>,
 ) {
+  let text = normalize_nfc(text);
+  // Combining marks belong to the preceding letter. Not every combination has
+  // a composed form, and NFC even decomposes some letters (e.g. U+09DF).
   let words = text
-    .split(|character| !char::is_alphabetic(character))
+    .split(|character: char| {
+      !character.is_alphabetic()
+        && !is_combining_mark(character)
+        && !is_joiner(character)
+    })
+    // Drop marks and joiners without a letter, as used in emoji sequences
+    .map(|word| {
+      word
+        .trim_start_matches(|c| is_combining_mark(c) || is_joiner(c))
+        .trim_end_matches(is_joiner)
+    })
     .filter(|word| !word.is_empty());
 
   for word in words {
     if case_sensitive || is_lowercase(word) {
       increment(frequency_map, word);
     } else {
-      increment(frequency_map, &word.to_lowercase());
+      // Lowercasing can yield a composable sequence (e.g. J + caron)
+      increment(frequency_map, &normalize_nfc(&word.to_lowercase()));
     }
   }
+}
+
+/// Zero-width (non-)joiners appear inside of words,
+/// e.g. in Persian and Indic scripts
+fn is_joiner(character: char) -> bool {
+  matches!(character, '\u{200c}' | '\u{200d}')
 }
 
 /// Increment the count of a word, allocating only for new words
@@ -182,6 +204,55 @@ mod tests {
         .iter()
         .map(|(word, count)| (word.to_string(), *count))
         .collect();
+
+    assert_eq!(frequency_map, expected_map);
+  }
+
+  #[test]
+  fn generate_frequency_map_keeps_combining_marks_in_words() {
+    let text = "সম\u{9df} সম\u{9af}\u{9bc} \
+      ল\u{95c}কা ল\u{921}\u{93c}কা \
+      \u{1ecd}\u{301}mọ o\u{323}\u{301}mọ";
+    let frequency_map = generate_frequency_map(text, false);
+    let expected_map: HashMap<String, i32> = [
+      ("সম\u{9af}\u{9bc}", 2),
+      ("ল\u{921}\u{93c}কা", 2),
+      ("\u{1ecd}\u{301}mọ", 2),
+    ]
+    .iter()
+    .map(|(word, count)| (word.to_string(), *count))
+    .collect();
+
+    assert_eq!(frequency_map, expected_map);
+  }
+
+  #[test]
+  fn generate_frequency_map_ignores_marks_without_letter() {
+    let frequency_map =
+      generate_frequency_map("a\u{2764}\u{fe0f}b \u{2764}\u{fe0f}", false);
+    let expected_map: HashMap<String, i32> =
+      [("a".to_string(), 1), ("b".to_string(), 1)].into();
+
+    assert_eq!(frequency_map, expected_map);
+  }
+
+  #[test]
+  fn generate_frequency_map_normalizes_after_lowercasing() {
+    let frequency_map =
+      generate_frequency_map("J\u{30c} j\u{30c} \u{1f0}", false);
+    let expected_map: HashMap<String, i32> =
+      [("\u{1f0}".to_string(), 3)].into();
+
+    assert_eq!(frequency_map, expected_map);
+  }
+
+  #[test]
+  fn generate_frequency_map_keeps_joiners_only_inside_words() {
+    // Persian word with a ZWNJ, emoji ZWJ sequence, dangling joiners
+    let text = "می\u{200c}خواهم 👩\u{200d}💻 \u{200d}a\u{200c}";
+    let frequency_map = generate_frequency_map(text, false);
+    let expected_map: HashMap<String, i32> =
+      [("می\u{200c}خواهم".to_string(), 1), ("a".to_string(), 1)].into();
 
     assert_eq!(frequency_map, expected_map);
   }
