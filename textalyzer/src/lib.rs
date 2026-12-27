@@ -16,7 +16,7 @@ extern crate unicode_width;
 use colored::Colorize;
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::hash::Hash;
 use std::io::Write;
@@ -187,6 +187,11 @@ pub fn run<A: Write>(
           );
         }
       }
+
+      let mut seen = HashSet::new();
+      all_files.retain(|path| {
+        seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone()))
+      });
 
       if !json && scanned_dirs == 0 && scanned_files > 0 {
         writeln!(

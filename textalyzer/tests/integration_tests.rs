@@ -90,3 +90,33 @@ fn json_output_is_valid_for_files_and_directories() {
     }
   }
 }
+
+#[test]
+fn duplication_does_not_count_the_same_file_twice() {
+  let dir = tempfile::tempdir().unwrap();
+  let sub = dir.path().join("sub");
+  std::fs::create_dir(&sub).unwrap();
+  let file = sub.join("unique.txt");
+  let text = "unique first line\nunique second line\nunique third line\n";
+  std::fs::write(&file, text).unwrap();
+
+  let scan = || {
+    let output = Command::new(env!("CARGO_BIN_EXE_textalyzer"))
+      .current_dir(dir.path())
+      .args(["duplication", "--json", ".", "sub", "./sub/unique.txt"])
+      .output()
+      .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+  };
+
+  assert_eq!(scan(), serde_json::json!([]));
+
+  std::fs::write(sub.join("copy.txt"), text).unwrap();
+  let result = scan();
+  let duplicates = result.as_array().unwrap();
+  assert_eq!(duplicates.len(), 1);
+  let locations = duplicates[0]["locations"].as_array().unwrap();
+  assert_eq!(locations.len(), 2);
+  assert_ne!(locations[0]["path"], locations[1]["path"]);
+}
