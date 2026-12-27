@@ -31,10 +31,9 @@ fn histogram_combines_canonically_equivalent_words() {
 fn it_can_be_called_with_histogram_args() {
   // Build paths correctly
   let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-  let exe_path = root_dir.join("target/debug/textalyzer");
   let example_path = root_dir.join("examples/1984.txt");
 
-  let output = Command::new(exe_path)
+  let output = Command::new(env!("CARGO_BIN_EXE_textalyzer"))
     .args(&["histogram", example_path.to_str().unwrap()])
     .output()
     .expect("failed to execute process");
@@ -51,11 +50,10 @@ fn it_can_be_called_with_histogram_args() {
 fn it_can_be_called_with_duplication_multiple_paths() {
   // Build paths correctly
   let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-  let exe_path = root_dir.join("target/debug/textalyzer");
   let example_path1 = root_dir.join("examples/duplicates.py");
   let example_path2 = root_dir.join("examples/herr_von_ribbeck.txt");
 
-  let output = Command::new(exe_path)
+  let output = Command::new(env!("CARGO_BIN_EXE_textalyzer"))
     .args(&[
       "duplication",
       example_path1.to_str().unwrap(),
@@ -71,4 +69,24 @@ fn it_can_be_called_with_duplication_multiple_paths() {
     "\n\nERROR or unexpected output:\n{}",
     String::from_utf8_lossy(&output.stderr),
   );
+}
+
+#[test]
+fn json_output_is_valid_for_files_and_directories() {
+  let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+
+  for subcommand in ["histogram", "duplication", "line-length"] {
+    for path in ["examples/duplicates.py", "examples"] {
+      let output = Command::new(env!("CARGO_BIN_EXE_textalyzer"))
+        .args([subcommand, "--json"])
+        .arg(root_dir.join(path))
+        .output()
+        .unwrap();
+
+      assert!(output.status.success(), "{subcommand} {path}");
+      let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{subcommand} {path}: {error}"));
+      assert!(!json.as_array().unwrap().is_empty(), "{subcommand} {path}");
+    }
+  }
 }
