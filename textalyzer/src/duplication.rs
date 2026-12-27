@@ -1,7 +1,16 @@
+use crate::normalize_nfc;
 use crate::types::FileEntry;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+fn normalized_contents(files: &[FileEntry]) -> Vec<Cow<'_, str>> {
+  files
+    .par_iter()
+    .map(|file| normalize_nfc(file.content.as_str().unwrap_or_default()))
+    .collect()
+}
 
 /// Find single-line duplications in a given text.
 /// Works with both memory mapped files and regular string content.
@@ -15,14 +24,12 @@ pub fn find_duplicate_lines(
     |line: &str| BuildHasherDefault::<DefaultHasher>::default().hash_one(line);
 
   // (hash, trimmed line, file index, line number)
-  let mut lines: Vec<(u64, &str, u32, u32)> = files
+  let contents = normalized_contents(&files);
+  let mut lines: Vec<(u64, &str, u32, u32)> = contents
     .par_iter()
     .enumerate()
-    .flat_map_iter(|(file_idx, file)| {
-      file
-        .content
-        .as_str()
-        .unwrap_or_default()
+    .flat_map_iter(|(file_idx, content)| {
+      content
         .lines()
         .enumerate()
         .filter_map(move |(line_idx, line)| {
@@ -89,14 +96,10 @@ pub fn find_multi_line_duplications(
 ) -> Vec<(String, Vec<(String, u32)>)> {
   let min_lines = min_lines.max(1);
 
-  let file_lines: Vec<Vec<&str>> = files
+  let contents = normalized_contents(&files);
+  let file_lines: Vec<Vec<&str>> = contents
     .par_iter()
-    .map(|f| {
-      f.content
-        .as_str()
-        .map(|c| c.lines().collect())
-        .unwrap_or_default()
-    })
+    .map(|content| content.lines().collect())
     .collect();
 
   // Intern trimmed lines. Id 0 is reserved for empty lines.
@@ -455,6 +458,28 @@ mod tests {
   use std::io::Write;
   use std::time::Instant;
   use tempfile::tempdir;
+
+  #[test]
+  fn duplication_matches_canonically_equivalent_lines() {
+    let files = || {
+      vec![FileEntry {
+        name: "sample.txt".to_string(),
+        content: MappedContent::String(
+          "Café number one\nSecond café\n\nCafe\u{301} number one\nSecond cafe\u{301}\n"
+            .to_string(),
+        ),
+      }]
+    };
+    let locations =
+      vec![("sample.txt".to_string(), 1), ("sample.txt".to_string(), 4)];
+    let single_lines = find_duplicate_lines(files());
+    assert!(single_lines
+      .contains(&("Café number one".to_string(), locations.clone())));
+    assert_eq!(
+      find_multi_line_duplications(files(), 2),
+      vec![("Café number one\nSecond café".to_string(), locations)]
+    );
+  }
 
   #[test]
   fn test_find_duplicate_lines() {
