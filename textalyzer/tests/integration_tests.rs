@@ -4,6 +4,30 @@ use std::path::Path;
 use std::process::Command;
 
 #[test]
+fn histogram_combines_canonically_equivalent_words() {
+  let file = tempfile::NamedTempFile::new().unwrap();
+  std::fs::write(file.path(), "Café Cafe\u{301} ﬁ fi").unwrap();
+
+  let output = Command::new(env!("CARGO_BIN_EXE_textalyzer"))
+    .args(["histogram", "--json", "--case-sensitive"])
+    .arg(file.path())
+    .output()
+    .unwrap();
+
+  assert!(output.status.success(), "{:?}", output.stderr);
+  let histogram: serde_json::Value =
+    serde_json::from_slice(&output.stdout).unwrap();
+  assert_eq!(
+    histogram,
+    serde_json::json!([
+      {"word": "Café", "count": 2},
+      {"word": "fi", "count": 1},
+      {"word": "ﬁ", "count": 1},
+    ])
+  );
+}
+
+#[test]
 fn it_can_be_called_with_histogram_args() {
   // Build paths correctly
   let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

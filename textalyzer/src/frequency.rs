@@ -1,3 +1,4 @@
+use crate::normalize_nfc;
 use pad::{Alignment, PadStr};
 use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
@@ -52,6 +53,7 @@ pub fn add_word_frequencies(
   case_sensitive: bool,
   frequency_map: &mut HashMap<String, i32>,
 ) {
+  let text = normalize_nfc(text);
   let words = text
     .split(|character| !char::is_alphabetic(character))
     .filter(|word| !word.is_empty());

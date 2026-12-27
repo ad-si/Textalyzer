@@ -1,4 +1,5 @@
 use crate::merge_counts;
+use crate::normalize_nfc;
 use crate::types::FileEntry;
 use crate::types::LineLengthItem;
 use pad::{Alignment, PadStr};
@@ -20,7 +21,7 @@ fn calculate_line_length_histogram(
     .fold(HashMap::new, |mut histogram, file| {
       // Skip invalid UTF-8
       if let Some(content) = file.content.as_str() {
-        for line in content.lines() {
+        for line in normalize_nfc(content).lines() {
           let length = UnicodeWidthStr::width(line);
           *histogram.entry(length).or_insert(0) += 1;
         }

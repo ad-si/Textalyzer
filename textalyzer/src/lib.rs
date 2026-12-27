@@ -15,11 +15,13 @@ extern crate unicode_width;
 
 use colored::Colorize;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::hash::Hash;
 use std::io::Write;
 use std::path::Path;
+use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 use duplication::{find_duplicate_lines, find_multi_line_duplications};
 use file_utils::{find_all_files, load_files};
@@ -28,6 +30,15 @@ use line_length::process_and_output_line_length;
 use output::output_duplications;
 use types::{Command, Config, FrequencyItem};
 use types::{DuplicationItem, DuplicationLocation};
+
+/// Borrow text already in NFC, including ASCII and canonical memory-mapped text.
+pub(crate) fn normalize_nfc(text: &str) -> Cow<'_, str> {
+  if text.is_ascii() || is_nfc(text) {
+    Cow::Borrowed(text)
+  } else {
+    Cow::Owned(text.nfc().collect())
+  }
+}
 
 /// Merge two count maps by adding up the counts, reusing the larger map
 pub(crate) fn merge_counts<K: Eq + Hash, V: std::ops::AddAssign + Default>(

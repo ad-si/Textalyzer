@@ -13,6 +13,9 @@ CLI | Web
 
 ## Usage
 
+Text is normalized to Unicode NFC before analysis, so composed and decomposed
+spellings of the same word are counted together. Input files are left intact.
+
 ```sh
 # Word frequency histogram
 textalyzer histogram <path> [<additional paths...>]
