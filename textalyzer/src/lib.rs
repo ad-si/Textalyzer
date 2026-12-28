@@ -19,10 +19,6 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::hash::Hash;
 use std::io::Write;
-<<<<<<< fix/normalize-unicode-input
-use std::path::Path;
-=======
->>>>>>> main
 use unicode_normalization::{is_nfc, UnicodeNormalization};
 
 use duplication::{find_duplicate_lines, find_multi_line_duplications};

@@ -55,11 +55,8 @@ pub fn add_word_frequencies(
   frequency_map: &mut HashMap<String, i32>,
 ) {
   let text = normalize_nfc(text);
-<<<<<<< fix/normalize-unicode-input
-=======
   // Combining marks belong to the preceding letter. Not every combination has
   // a composed form, and NFC even decomposes some letters (e.g. U+09DF).
->>>>>>> main
   let words = text
     .split(|character: char| {
       !character.is_alphabetic()
