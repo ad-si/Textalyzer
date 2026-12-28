@@ -34,7 +34,7 @@ pub fn find_duplicate_lines(
         .enumerate()
         .filter_map(move |(line_idx, line)| {
           let trimmed = line.trim();
-          (trimmed.len() > 5).then(|| {
+          trimmed.chars().nth(5).is_some().then(|| {
             (hash(trimmed), trimmed, file_idx as u32, line_idx as u32 + 1)
           })
         })
@@ -767,6 +767,23 @@ mod tests {
           vec![("file1.txt".into(), 7), ("file2.txt".into(), 3)],
         ),
       ]
+    );
+  }
+
+  #[test]
+  fn find_duplicate_lines_counts_characters_not_bytes() {
+    let files = vec![FileEntry {
+      name: "sample.txt".to_string(),
+      content: MappedContent::String(
+        "äöüäö\näöüäö\näöüäöü\näöüäöü\n".to_string(),
+      ),
+    }];
+    assert_eq!(
+      find_duplicate_lines(files),
+      vec![(
+        "äöüäöü".to_string(),
+        vec![("sample.txt".to_string(), 3), ("sample.txt".to_string(), 4)]
+      )]
     );
   }
 }

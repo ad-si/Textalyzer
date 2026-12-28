@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-27 - v0.6.1
+
+- Normalize text to Unicode NFC before analysis, so that composed and
+    decomposed spellings of the same text are treated as equal.
+- Scan each file only once when the specified paths overlap.
+- Subcommand `histogram`:
+  - Keep combining marks and zero-width (non-)joiners inside words.
+- Subcommand `duplication`:
+  - Apply the minimum length of duplicate lines to characters
+      instead of bytes.
+- Subcommands `duplication` and `line-length`:
+  - Fix invalid `--json` output by not printing progress messages.
+
+
 ## 2026-12-18 - v0.6.0
 
 - Subcommand `histogram`:

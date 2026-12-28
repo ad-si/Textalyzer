@@ -13,8 +13,10 @@ CLI | Web
 
 ## Usage
 
-Text is normalized to Unicode NFC before analysis, so composed and decomposed
-spellings of the same word are counted together. Input files are left intact.
+Words and duplicated lines are compared in Unicode NFC, so composed and
+decomposed spellings of the same text are treated as equal.
+Input files are left intact, but words and duplicated sections are printed
+in NFC and may therefore differ from the bytes in the source files.
 
 ```sh
 # Word frequency histogram

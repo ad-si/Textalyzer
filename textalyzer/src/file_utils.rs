@@ -1,11 +1,14 @@
 use crate::types::{FileEntry, LineEntry, MappedContent};
+use colored::Colorize;
 use ignore::WalkBuilder;
 use ignore::WalkState;
 use memmap2::MmapOptions;
 use rayon::prelude::*;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -63,6 +66,132 @@ const MAX_IO_THREADS: usize = 8;
 
 fn io_threads() -> usize {
   rayon::current_num_threads().clamp(1, MAX_IO_THREADS)
+}
+
+/// Run a function in a thread pool sized for file system access
+fn with_io_pool<R: Send>(function: impl FnOnce() -> R + Send) -> R {
+  let pool = rayon::ThreadPoolBuilder::new()
+    .num_threads(io_threads())
+    .build();
+  match pool {
+    Ok(pool) => pool.install(function),
+    Err(_) => function(),
+  }
+}
+
+/// Collect the files at the given paths, walking directories recursively.
+/// Each file is returned only once, even if the paths overlap.
+/// Unless `json` is set, progress messages are written to `output_stream`.
+pub fn collect_files<W: Write>(
+  paths: &[String],
+  json: bool,
+  output_stream: &mut W,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+  let mut all_files = Vec::new();
+  let mut scanned_dirs = 0;
+
+  for path_str in paths {
+    let path = Path::new(path_str);
+
+    if path.is_file() {
+      all_files.push((path.to_path_buf(), false));
+    } else if path.is_dir() {
+      let files = find_all_files(path)?;
+      if !json {
+        writeln!(
+          output_stream,
+          "{}",
+          format!(
+            "🔎 Scanning {} files in directory: {}",
+            files.len(),
+            path.display()
+          )
+          .bold()
+        )?;
+      }
+      all_files.extend(files.into_iter().map(|file| (file, true)));
+      scanned_dirs += 1;
+    } else {
+      return Err(format!("Path does not exist: {}", path.display()).into());
+    }
+  }
+
+  let all_files = remove_repeated_files(all_files);
+
+  if all_files.is_empty() {
+    return Err("No valid files found in the specified paths".into());
+  }
+
+  if !json && scanned_dirs == 0 {
+    writeln!(
+      output_stream,
+      "{}",
+      format!("🔎 Scanning {} file(s)", all_files.len()).bold()
+    )?;
+  }
+
+  Ok(all_files)
+}
+
+/// Resolve paths to their canonical form, falling back to the path itself.
+/// `canonicalize` is slow, so for files found by walking a directory
+/// only the parent directories are resolved, once each.
+/// Paths given by the user (`is_walked` is false) are always fully resolved,
+/// as their spelling can differ on case-insensitive file systems.
+fn resolve_paths(files: &[(PathBuf, bool)]) -> Vec<PathBuf> {
+  let canonicalize =
+    |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+
+  let parents: HashSet<&Path> = files
+    .iter()
+    .filter(|(_, is_walked)| *is_walked)
+    .filter_map(|(path, _)| path.parent())
+    .collect();
+
+  with_io_pool(|| {
+    let resolved_parents: HashMap<&Path, PathBuf> = parents
+      .into_par_iter()
+      .map(|parent| (parent, canonicalize(parent)))
+      .collect();
+
+    files
+      .par_iter()
+      .map(|(path, is_walked)| {
+        let parent = path.parent().and_then(|p| resolved_parents.get(p));
+        match (parent, path.file_name()) {
+          (Some(parent), Some(name)) if *is_walked && !path.is_symlink() => {
+            parent.join(name)
+          }
+          _ => canonicalize(path),
+        }
+      })
+      .collect()
+  })
+}
+
+/// Keep one path per file, comparing resolved paths.
+/// The first path wins, but a regular path is preferred over a symlink.
+/// Hard links have distinct resolved paths and are therefore all kept.
+fn remove_repeated_files(files: Vec<(PathBuf, bool)>) -> Vec<PathBuf> {
+  let resolved = resolve_paths(&files);
+
+  let mut unique: Vec<PathBuf> = Vec::with_capacity(files.len());
+  let mut indices = HashMap::with_capacity(files.len());
+  for ((path, _), resolved) in files.into_iter().zip(resolved) {
+    match indices.entry(resolved) {
+      Entry::Vacant(entry) => {
+        entry.insert(unique.len());
+        unique.push(path);
+      }
+      Entry::Occupied(entry) => {
+        let kept = &mut unique[*entry.get()];
+        if kept.is_symlink() && !path.is_symlink() {
+          *kept = path;
+        }
+      }
+    }
+  }
+  unique
 }
 
 /// Recursively find all files in a directory using the ignore crate.
@@ -172,19 +301,12 @@ fn load_file(path: &Path) -> Option<FileEntry> {
 pub fn load_files(
   paths: Vec<PathBuf>,
 ) -> Result<Vec<FileEntry>, Box<dyn Error>> {
-  let load = || {
+  Ok(with_io_pool(|| {
     paths
       .par_iter()
       .filter_map(|path| load_file(path))
       .collect()
-  };
-  let pool = rayon::ThreadPoolBuilder::new()
-    .num_threads(io_threads())
-    .build();
-  Ok(match pool {
-    Ok(pool) => pool.install(load),
-    Err(_) => load(),
-  })
+  }))
 }
 
 #[cfg(test)]
